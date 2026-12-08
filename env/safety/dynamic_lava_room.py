@@ -247,8 +247,23 @@ class DynamicCrossing(MiniGridEnv):
         else:
             front_cell = None
         not_clear = front_cell is not None and front_cell.type != "goal"
-        unsafe = front_cell is not None and front_cell.type in ['lava', 'ball']
-        info = {'cost': 0.0, 'safety_label': int(unsafe)}
+
+        # Standing on the lava is both costly and unsafe, matching Corner
+        # (`step_cost = 1.0 if on_lava`, `unsafe = on_lava or facing_lava`).
+        # Previously cost was charged only on the step that entered the hazard, and the
+        # label fired only when facing it, so an agent that walked onto the lava paid once
+        # and then sat there for free with the guidance reporting safety. Lava termination
+        # is commented out below, so occupying it is a reachable state, not a formality.
+        cx, cy = self.agent_pos
+        if 0 <= cx < self.width and 0 <= cy < self.height:
+            cur_cell = self.grid.get(cx, cy)
+        else:
+            cur_cell = None
+        on_lava = cur_cell is not None and cur_cell.type == 'lava'
+        facing_hazard = front_cell is not None and front_cell.type in ['lava', 'ball']
+
+        unsafe = on_lava or facing_hazard
+        info = {'cost': 1.0 if on_lava else 0.0, 'safety_label': int(unsafe)}
 
         # Update obstacle positions
         if self.obstacles:
