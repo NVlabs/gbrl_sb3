@@ -391,7 +391,7 @@ class CostRolloutBuffer(RolloutBuffer):
         # TD(lambda) estimator, see Github PR #375 or "Telescoping in TD(lambda)"
         # in David Silver Lecture 4: https://www.youtube.com/watch?v=PnHCvfgC_ZA
         self.returns = self.advantages + self.values
-        self.cost_returns = self.advantages_costs + self.costs
+        self.cost_returns = self.advantages_costs + self.value_costs
 
     def get(self, batch_size: Optional[int] = None) -> Generator[CostRolloutBufferSamples, None, None]:
         assert self.full, ""
@@ -923,7 +923,7 @@ class CostCategoricalRolloutBuffer(BaseBuffer):
         # TD(lambda) estimator, see Github PR #375 or "Telescoping in TD(lambda)"
         # in David Silver Lecture 4: https://www.youtube.com/watch?v=PnHCvfgC_ZA
         self.returns = self.advantages + self.values
-        self.cost_returns = self.advantages_costs + self.costs
+        self.cost_returns = self.advantages_costs + self.value_costs
 
     def add(
         self,
