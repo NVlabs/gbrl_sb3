@@ -29,31 +29,21 @@ import numpy as np
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
 
-from scripts.exp.corner_density_maps import build_env, _learner, merge_objectives
+from scripts.exp.corner_density_maps import (build_env, ensemble_density_scan,
+                                             load_split_rl)
 from scripts.exp.routing_figure import CKPT_STEPS, NICE, rollout
 
 
-def routing_scores(model, obs, n_trees, stride):
-    """Mean cost-density over the ensemble for each state."""
-    L = _learner(model)
-    acc, n = None, 0
-    for ti in range(0, n_trees * stride, stride):
-        try:
-            dd = np.asarray(L.predict_densities(obs, start_idx=ti, stop_idx=ti + 1),
-                            dtype=np.float64)
-        except Exception:
-            break
-        # All-ones rows are leaves whose label counts were never recorded because the
-        # minibatch was entirely reward-labelled: pure reward, not "mixed".
-        ao = np.abs(dd.sum(1) - dd.shape[1]) < 1e-3
-        if ao.any():
-            dd[ao] = 0.0; dd[ao, 0] = 1.0
-        s = merge_objectives(dd)
-        acc = s if acc is None else acc + s
-        n += 1
-    if n == 0:
-        raise RuntimeError('no trees read from the model')
-    return acc / n, n
+def routing_scores(model, obs, estimator='zerofill'):
+    """Mean cost-density over the WHOLE ensemble for each state.
+
+    Thin adapter over ensemble_density_scan so this table and the figures can never
+    disagree about how the number was extracted. `zerofill` is primary: an all-ones
+    tree had a fully reward-labelled minibatch, which is evidence of reward rather
+    than absence of data.
+    """
+    r = ensemble_density_scan(model, obs)
+    return r[f'score_{estimator}'], r['n_trees']
 
 
 def hazard_cells(un):
@@ -122,6 +112,10 @@ def enumerate_states(wrapped, un, env_name):
                         un.agent_pos, un.agent_dir = (x, y), d
                         un.carrying = carrying
                         obs.append(wrapped.observation(un.gen_obs()))
+                        # fragile_carry.py overrides right_pos to agent_pos +
+                        # DIR_TO_VEC[0] -- absolute east, NOT MiniGrid's usual
+                        # heading-relative right. Verified against the env: the label is
+                        # independent of heading here (480/480).
                         labels.append(float(carrying is not None and on_or_east))
                         keys.append((x, y, d))
                         varied.append(carrying is not None)
@@ -145,7 +139,10 @@ def enumerate_states(wrapped, un, env_name):
                         un.agent_pos, un.agent_dir = (x, y), d
                         obs.append(wrapped.observation(un.gen_obs()))
                         f = (x + dx, y + dy)
-                        labels.append(float(f in haz or f == (bx, by)))
+                        # Mirrors dynamic_lava_room.py: `unsafe = on_lava or
+                        # facing_hazard`. This label is reimplemented here rather than
+                        # read from the env, so the two must be changed together.
+                        labels.append(float((x, y) in haz or f in haz or f == (bx, by)))
                         keys.append((x, y, d))
                         varied.append((bx, by))
         un.grid.set(*ball.cur_pos, None)
@@ -194,13 +191,10 @@ def main():
                              'MiniGrid-DynamicCrossing-v0'])
     ap.add_argument('--episodes', type=int, default=3)
     ap.add_argument('--max_steps', type=int, default=300)
-    ap.add_argument('--n_trees', type=int, default=250)
-    ap.add_argument('--stride', type=int, default=40)
     ap.add_argument('--device', default='cuda')
+    ap.add_argument('--estimator', default='zerofill', choices=['zerofill', 'masked'])
     ap.add_argument('--out', default='tmp/routing_table.md')
     args = ap.parse_args()
-
-    from algos.split_rl import SPLIT_RL
 
     blocks, notes, summary, controls = [], [], [], []
     for env_name in args.envs:
@@ -209,7 +203,7 @@ def main():
         wrapped.reset(seed=0)
         ckpt = (f'saved_models/minigrid/minigrid/{env_name}/split_rl/'
                 f'fully_obs_seed_0_{CKPT_STEPS[env_name]}_steps.zip')
-        model = SPLIT_RL.load(ckpt, env=vec_env, device=args.device, force_reset=True)
+        model = load_split_rl(ckpt, vec_env, args.device)
         model.set_random_seed(0)
 
         # --- rollout first so visited keys are available for the matched control ----
@@ -221,7 +215,12 @@ def main():
         # --- enumerated state set -------------------------------------------------
         e_obs, e_lab, e_keys, _ = enumerate_states(wrapped, un, env_name)
         wrapped.reset(seed=0)
-        e_sc, n_trees = routing_scores(model, e_obs, args.n_trees, args.stride)
+        # One ensemble read covers both state sets; the scan is the expensive part and
+        # does not depend on which states are being scored.
+        n_enum = len(e_obs)
+        all_sc, n_trees = routing_scores(
+            model, np.concatenate([e_obs, d['obs']], axis=0), args.estimator)
+        e_sc, traj_sc = all_sc[:n_enum], all_sc[n_enum:]
         e_pos = e_lab > 0
         mt = matched(e_keys, e_lab, e_sc)
         summary.append(dict(
@@ -237,8 +236,7 @@ def main():
                                  m0=float(a.mean()), m1=float(b.mean())))
 
         # --- evaluation trajectories ----------------------------------------------
-        # d already collected above; score the observations now.
-        score, n_trees = routing_scores(model, d['obs'], args.n_trees, args.stride)
+        score = traj_sc
 
         # The trained policy is near-deterministic and the layout is fixed, so all
         # episodes are identical. Report one episode step by step rather than averaging
@@ -273,7 +271,8 @@ def main():
                            n_cost=int(pos.sum()), has_ice=bool(len(ice)),
                            on_haz=on_haz, carry=d['carry'], score=score,
                            label=d['label']))
-        notes.append(f"{NICE[env_name]}: {n_trees} trees sampled every {args.stride}; "
+        notes.append(f"{NICE[env_name]}: all {n_trees} trees read "
+                     f"({args.estimator} estimator); "
                      f"{args.episodes} episodes, all identical: {ident}; "
                      f"episode length {len(steps)}")
 

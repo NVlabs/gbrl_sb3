@@ -77,6 +77,54 @@ def build_env(env_name: str, seed: int):
     return vec_env, vec_env.envs[0]
 
 
+def assert_interpreter():
+    """Fail early and legibly if run under an interpreter that cannot read the models.
+
+    The checkpoints were written with numpy >= 1.25 / SB3 >= 2.4. Under an older
+    stack `action_space`, `lr_schedule` and `_label_noise_rng` fail to unpickle;
+    stable_baselines3's save_util catches that, warns, and *drops the key*, which
+    only surfaces much later as a confusing KeyError about missing spaces. The
+    project venv (safety_gym_venv, numpy 1.23.5 / SB3 2.1.0) is such a stack.
+    """
+    import numpy as _np
+    import stable_baselines3 as _sb3
+
+    def _ver(s):
+        return tuple(int(p) for p in s.split('.')[:2] if p.isdigit())
+
+    if _ver(_sb3.__version__) < (2, 4) or _ver(_np.__version__) < (1, 25):
+        raise RuntimeError(
+            f"incompatible interpreter: SB3 {_sb3.__version__}, numpy {_np.__version__}.\n"
+            "These checkpoints need SB3 >= 2.4 and numpy >= 1.25.\n"
+            "Run with `python3.10` (system), NOT ./safety_gym_venv/bin/python."
+        )
+
+
+def load_split_rl(ckpt: str, vec_env, device: str = 'cuda', cls=None):
+    """Load a Split-RL checkpoint for *inference only*.
+
+    `custom_objects` substitutes the few pickled objects before deserialization
+    (stable_baselines3/common/save_util.py), so a version mismatch in any of them
+    cannot silently drop a key. None of them affects inference: lr_schedule and
+    clip_range are consumed only by _setup_model, and _label_noise_rng only during
+    training.
+    """
+    assert_interpreter()
+    if cls is None:
+        from algos.split_rl import SPLIT_RL as cls
+    if not os.path.exists(ckpt):
+        raise FileNotFoundError(f"checkpoint not found: {ckpt}")
+    custom = {
+        'observation_space': vec_env.observation_space,
+        'action_space': vec_env.action_space,
+        'lr_schedule': lambda _: 0.0,
+        'clip_range': lambda _: 0.0,
+        '_label_noise_rng': np.random.default_rng(0),
+    }
+    return cls.load(ckpt, env=vec_env, device=device, force_reset=True,
+                    custom_objects=custom)
+
+
 def start_states(unwrapped, mode: str, n_episodes: int, include_lava: bool, rng) -> list:
     """Enumerate (x, y, dir) start states.
 
@@ -176,6 +224,106 @@ def scan_tree_validity(model):
         elif bad.any():
             mixed += 1
     return dead, mixed
+
+
+def ensemble_density_scan(model, obs: np.ndarray, chunk: int = 8192, verbose: bool = True):
+    """Per-state objective densities over the WHOLE ensemble, under both decodings.
+
+    Reads every tree -- no stride, no probe count. Returns both estimators so the
+    choice between them is auditable rather than baked in:
+
+      zerofill  an all-ones tree is one whose minibatch was 100% reward-labelled
+                (gbt_learner.py nulls an all-zero label vector, so the density is
+                never written). Its true density is the one-hot [1,0,...], and it
+                is real evidence that the region is pure reward. Counting it is the
+                unbiased estimator of "fraction of all training samples that were
+                cost-labelled".
+      masked    those trees do not vote. Estimates the conditional quantity
+                "...among trees whose minibatch contained at least one cost sample".
+                Only justified when all-ones means *empty leaf* (no data at all),
+                which is bug #1 in docs/gbrl_cuda_oblivious_density_bug.md and is
+                absent from every current checkpoint.
+
+    When no tree is partially damaged -- i.e. each tree is wholly valid or wholly
+    all-ones -- both have an exact closed form off a single full-ensemble call,
+    because predict_densities returns the MEAN over the tree range and ranges
+    compose. Then every state loses exactly the same trees, so
+    ``zerofill = valid_fraction * masked`` identically.
+
+    Returns a dict; see keys at the end of the function.
+    """
+    learner = _learner(model)
+    n_trees = int(model.policy.model.get_num_trees())
+    dead, mixed = scan_tree_validity(model)
+    n_dead = int(dead.sum())
+    v = (n_trees - n_dead) / float(n_trees)
+    if verbose:
+        print(f"  ensemble: {n_trees} trees | {n_dead} all-ones | {mixed} partially "
+              f"damaged | valid fraction {v:.4f}")
+    if n_dead == n_trees:
+        raise RuntimeError("every tree is all-ones; no density information survives")
+
+    n_objs = None
+    if mixed == 0:
+        raw, _ = predict_densities_raw(model, obs, chunk)
+        n_objs = raw.shape[1]
+        # A dead tree contributes 1.0 to every objective; it should contribute the
+        # one-hot e0. Subtract the difference from the mean over all trees.
+        zf = raw.copy()
+        zf[:, 1:] -= n_dead / float(n_trees)
+        # Masked = mean over the valid trees only: remove the dead trees' all-ones
+        # contribution entirely and renormalise by the valid count.
+        mk = (raw - n_dead / float(n_trees)) / v
+        votes = np.full(len(obs), n_trees - n_dead, dtype=np.float64)
+        path = 'closed_form'
+    else:
+        if verbose:
+            print("  partially damaged trees present -> per-tree scan (slow path)")
+        uniq, inverse = np.unique(obs, axis=0, return_inverse=True)
+        acc_zf = acc_mk = None
+        cnt = np.zeros(len(uniq))
+        for t in range(n_trees):
+            d = np.asarray(learner.predict_densities(uniq, start_idx=t, stop_idx=t + 1),
+                           dtype=np.float64)
+            if acc_zf is None:
+                acc_zf = np.zeros_like(d); acc_mk = np.zeros_like(d)
+            valid = np.abs(d.sum(axis=1) - 1.0) < 1e-3
+            acc_mk[valid] += d[valid]
+            cnt += valid
+            dz = d.copy(); dz[~valid] = 0.0; dz[~valid, 0] = 1.0
+            acc_zf += dz
+            if verbose and (t + 1) % 2000 == 0:
+                print(f"    {t + 1}/{n_trees} trees")
+        with np.errstate(invalid='ignore', divide='ignore'):
+            mk_u = np.where(cnt[:, None] > 0, acc_mk / np.maximum(cnt, 1)[:, None], np.nan)
+        zf, mk = (acc_zf / n_trees)[inverse], mk_u[inverse]
+        votes = cnt[inverse]
+        n_objs = zf.shape[1]
+        path = 'per_tree'
+
+    # Guards. Densities are distributions over objectives; masked must sum to 1.
+    zf = np.clip(zf, 0.0, None)
+    bad = np.abs(np.nansum(mk, axis=1) - 1.0) > 1e-3
+    if bad.any():
+        raise RuntimeError(f"masked densities do not sum to 1 for {int(bad.sum())} states")
+    if (votes <= 0).any():
+        raise RuntimeError("some state had no voting tree at all")
+
+    s_zf, s_mk = merge_objectives(zf), merge_objectives(mk)
+    # zerofill = v * masked, exactly, whenever no tree is partially damaged. Verify
+    # rather than assume: a violation means vote counts are state-dependent and the
+    # two estimators are not a pure rescale of one another.
+    if mixed == 0:
+        resid = float(np.max(np.abs(s_zf - v * s_mk)))
+        if verbose:
+            print(f"  identity check |zerofill - v*masked| max = {resid:.2e}")
+        if resid > 1e-6:
+            raise RuntimeError(f"zerofill != v*masked (max resid {resid:.2e})")
+
+    return dict(dens_zerofill=zf, dens_masked=mk,
+                score_zerofill=s_zf, score_masked=s_mk,
+                votes=votes, n_trees=n_trees, n_dead=n_dead, n_mixed=int(mixed),
+                valid_fraction=float(v), n_objs=int(n_objs), path=path)
 
 
 def predict_densities_zerofill(model, obs: np.ndarray, chunk: int = 8192):
@@ -544,12 +692,11 @@ def main():
     png_path = os.path.join(args.out_dir, 'corner_density_maps.png')
 
     if args.stage in ('collect', 'both'):
-        from algos.split_rl import SPLIT_RL
         from minigrid.core.world_object import Lava
 
         print(f"loading {args.model_path}")
         vec_env, wrapped = build_env(args.env_name, args.seed)
-        model = SPLIT_RL.load(args.model_path, env=vec_env, device=args.device, force_reset=True)
+        model = load_split_rl(args.model_path, vec_env, args.device)
         unwrapped = wrapped.unwrapped
 
         wrapped.reset(seed=args.seed)

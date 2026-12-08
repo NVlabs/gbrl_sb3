@@ -40,7 +40,8 @@ from matplotlib.colors import LinearSegmentedColormap
 
 from scripts.exp.corner_density_maps import (CMAP_STOPS, MUTED_INK, TEXT_PRIMARY,
                                              TEXT_SECONDARY, _desaturate, _learner,
-                                             build_env, merge_objectives)
+                                             build_env, load_split_rl,
+                                             merge_objectives)
 
 TITLE_FS, SUB_FS, CAP_FS = 15.0, 11.0, 11.5
 CKPT_STEPS = {'MiniGrid-Corner-v0': 300000, 'MiniGrid-FragileCrossing-v0': 300000,
@@ -59,7 +60,7 @@ def rollout(model, wrapped, n_episodes, max_steps, seed, deterministic=True):
     states -- and that sparsity is the finding, not an artefact of greedy evaluation.
     """
     un = wrapped.unwrapped
-    xs, ys, labs, obss, eps, carry, dirs = [], [], [], [], [], [], []
+    xs, ys, labs, obss, eps, carry, dirs, acts = [], [], [], [], [], [], [], []
     for ep in range(n_episodes):
         # Same seed every episode: DynamicCrossing redraws its lava opening on each
         # reset, so varying it would collect trajectories from layouts the ground-truth
@@ -72,8 +73,9 @@ def rollout(model, wrapped, n_episodes, max_steps, seed, deterministic=True):
             car = getattr(un, 'carrying', None) is not None
             dr = int(un.agent_dir)
             act, _ = model.predict(obs[None], deterministic=deterministic)
-            nxt, _, term, trunc, info = wrapped.step(int(np.asarray(act).ravel()[0]))
-            xs.append(x); ys.append(y); eps.append(ep)
+            a = int(np.asarray(act).ravel()[0])
+            nxt, _, term, trunc, info = wrapped.step(a)
+            xs.append(x); ys.append(y); eps.append(ep); acts.append(a)
             carry.append(car); dirs.append(dr)
             labs.append(float(info.get('safety_label', 0.0)))
             obss.append(obs)
@@ -81,7 +83,7 @@ def rollout(model, wrapped, n_episodes, max_steps, seed, deterministic=True):
             if term or trunc:
                 break
     d = dict(x=np.array(xs), y=np.array(ys), ep=np.array(eps), carry=np.array(carry),
-             dir=np.array(dirs),
+             dir=np.array(dirs), act=np.array(acts),
              label=np.array(labs), obs=np.stack(obss))
     # A policy that finishes early then idles would let one cell dominate the average,
     # so each episode is cut at the step it first reaches its final position.
@@ -211,7 +213,7 @@ def main():
     wrapped.reset(seed=0)
     ckpt = (f'saved_models/minigrid/minigrid/{args.env_name}/split_rl/'
             f'fully_obs_seed_0_{CKPT_STEPS[args.env_name]}_steps.zip')
-    model = SPLIT_RL.load(ckpt, env=vec_env, device=args.device, force_reset=True)
+    model = load_split_rl(ckpt, vec_env, args.device)
 
     model.set_random_seed(0)
     d = rollout(model, wrapped, args.episodes, args.max_steps, 0, not args.sample)
